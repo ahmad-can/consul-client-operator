@@ -124,9 +124,9 @@ class ConsulConfigBuilder:
         if not destination_path.exists() or not filecmp.cmp(
             health_check_script_path, destination_path, shallow=False
         ):
+            tmp_path = destination_path.with_name(f"{destination_path.name}.tmp")
             try:
                 # Copy aside and rename: Consul may be running the script at this moment
-                tmp_path = destination_path.with_name(f"{destination_path.name}.tmp")
                 shutil.copy(health_check_script_path, tmp_path)
                 tmp_path.replace(destination_path)
                 logger.info(f"TCP health check script copied to {destination_path}")
