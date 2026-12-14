@@ -13,6 +13,12 @@ from logging.handlers import TimedRotatingFileHandler
 PROTOCOL_VERSION = "1.0"
 # Consul kills a check after its timeout, so never wait on the receiver for longer than this.
 SOCKET_TIMEOUT = 3
+# A run that only queries has no nic-down or nic-up to send, so it can wait longer for the
+# reply without risking the write of the reconciled state.
+QUERY_TIMEOUT = 6
+# With no state file there is nothing on disk to say a nic-down may have been lost, so the
+# receiver is asked this often in that case.
+NO_STATE_QUERY_INTERVAL = 600
 
 
 class NetworkStatus(enum.Enum):
@@ -33,21 +39,38 @@ def read_state(state_file: str) -> dict:
         dict: ``{"failure_count": int, "alert_sent": bool, "success_count": int}``.
         Missing or unreadable files give the defaults (no failures, no alert sent).
     """
-    state = {"failure_count": 0, "alert_sent": False, "success_count": 0}
+    state = {
+        "failure_count": 0,
+        "alert_sent": False,
+        "success_count": 0,
+        "was_failing": False,
+        "last_query_time": 0.0,
+        "exists": False,
+        "readable": False,
+    }
     try:
         if os.path.exists(state_file):
+            state["exists"] = True
             with open(state_file, "r") as f:
                 state_data = json.load(f)
                 state["failure_count"] = state_data.get("failure_count", 0)
                 state["alert_sent"] = bool(state_data.get("alert_sent", False))
                 state["success_count"] = state_data.get("success_count", 0)
+                state["was_failing"] = bool(state_data.get("was_failing", False))
+                state["last_query_time"] = float(state_data.get("last_query_time", 0.0))
+                state["readable"] = True
     except Exception as e:
         logging.warning(f"Failed to read state file: {e}")
     return state
 
 
 def write_state(
-    state_file: str, failure_count: int, alert_sent: bool, success_count: int = 0
+    state_file: str,
+    failure_count: int,
+    alert_sent: bool,
+    success_count: int = 0,
+    was_failing: bool = False,
+    last_query_time: float = 0.0,
 ) -> bool:
     """Write the health check state.
 
@@ -59,6 +82,8 @@ def write_state(
         failure_count: The failure count to write.
         alert_sent: Whether a nic-down alert was sent (or attempted) and not yet cleared by nic-up.
         success_count: Consecutive successful checks since the nic-down was sent.
+        was_failing: Whether this run found the network unreachable.
+        last_query_time: When the receiver was last asked for its record.
 
     Returns:
         bool: True if write was successful, False otherwise.
@@ -71,6 +96,8 @@ def write_state(
                     "failure_count": failure_count,
                     "alert_sent": alert_sent,
                     "success_count": success_count,
+                    "was_failing": was_failing,
+                    "last_query_time": last_query_time,
                 },
                 f,
             )
@@ -106,15 +133,25 @@ def write_failure_count(state_file: str, failure_count: int) -> bool:
         bool: True if write was successful, False otherwise.
     """
     state = read_state(state_file)
-    return write_state(state_file, failure_count, state["alert_sent"], state["success_count"])
+    return write_state(
+        state_file,
+        failure_count,
+        state["alert_sent"],
+        state["success_count"],
+        state["was_failing"],
+        state["last_query_time"],
+    )
 
 
-def _exchange(socket_path: str, status: NetworkStatus) -> dict | None:
+def _exchange(
+    socket_path: str, status: NetworkStatus, timeout: float = SOCKET_TIMEOUT
+) -> dict | None:
     """Send a status message to the receiver and return its parsed reply.
 
     Args:
         socket_path: Path to the Unix socket, relative to SNAP_DATA.
         status: The network status to report or query.
+        timeout: Seconds to wait for the reply.
 
     Returns:
         The parsed reply, or None when the message could not be delivered or the
@@ -134,7 +171,7 @@ def _exchange(socket_path: str, status: NetworkStatus) -> dict | None:
         logging.debug(f"Sending message: {json_message}")
 
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(SOCKET_TIMEOUT)
+            sock.settimeout(timeout)
             sock.connect(socket_path)
             sock.sendall(json_message.encode())
 
@@ -188,7 +225,28 @@ def query_receiver(socket_path: str) -> dict | None:
         or None when it cannot be asked (receiver down, or an older receiver that
         does not know queries).
     """
-    return _exchange(socket_path, NetworkStatus.QUERY)
+    socket_path = os.path.join(os.environ["SNAP_DATA"], socket_path)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(QUERY_TIMEOUT)
+            sock.connect(socket_path)
+            sock.sendall(
+                json.dumps(
+                    {
+                        "version": PROTOCOL_VERSION,
+                        "timestamp": time.time(),
+                        "status": NetworkStatus.QUERY.value,
+                    }
+                ).encode()
+            )
+            response = json.loads(sock.recv(4096).decode().strip())
+    except Exception as e:
+        logging.info(f"Could not query the receiver: {e}")
+        return None
+    if response.get("status") == "error":
+        logging.debug(f"Receiver cannot answer queries: {response.get('message')}")
+        return None
+    return response
 
 
 def _any_server_unreachable(servers: list[str]) -> bool:
@@ -235,27 +293,50 @@ def _on_failure(
         # happened even if the ack timed out. Mark the alert as sent optimistically
         # so a delayed ack can never suppress the recovery nic-up.
         alert_sent = True
-        # Reset counter after sending alert
-        failure_count = 0
-        new_state = {"failure_count": failure_count, "alert_sent": alert_sent, "success_count": 0}
+        # The count is reset only once the alert is safely on disk. If the write
+        # fails, the old file is left as it was: it keeps a non-zero count (or the
+        # was_failing marker from an earlier run), which tells the next healthy
+        # check to reconcile with the receiver.
+        new_state = {
+            "failure_count": 0,
+            "alert_sent": alert_sent,
+            "success_count": 0,
+            "was_failing": True,
+            "last_query_time": state["last_query_time"],
+        }
         # Persist the flag before sending: if Consul kills us during the send/ack wait
         # the recovery nic-up must survive. Best-effort; a failed write only risks a
         # lost nic-up, not a duplicate action on the receiver.
         if state_file and not write_state(state_file, **new_state):
             logging.error("Failed to persist alert_sent before sending nic-down")
+            failure_count = state["failure_count"]
+        else:
+            failure_count = 0
         if not send_nic_down_alert(socket_path):
             logging.warning("nic-down ack not received (receiver may have acted anyway)")
 
-    return {"failure_count": failure_count, "alert_sent": alert_sent, "success_count": 0}
+    return {
+        "failure_count": failure_count,
+        "alert_sent": alert_sent,
+        "success_count": 0,
+        "was_failing": True,
+        "last_query_time": state["last_query_time"],
+    }
 
 
 def _on_success(state: dict, socket_path: str | None, monitoring_samples: int) -> dict:
-    """Reset the failure count and send nic-up once the network has stayed up.
+    """Count a healthy check and send nic-up once the network has stayed up.
 
     The nic-up is only sent after ``monitoring_samples`` consecutive successful checks,
     like the nic-down needs consecutive failures, so that a flapping link does not
     restart nova-compute on every blip. If the nic-up cannot be delivered the flag is
     kept, so the next check retries.
+
+    A failed state write can lose ``alert_sent`` while the receiver still holds an
+    evacuation record. So on the first healthy check after a failure, or when the
+    state file could not be read, the receiver is asked whether it is waiting for a
+    nic-up. A run that queries never also sends nic-up: each run has at most one slow
+    step, so it stays within the Consul check timeout.
 
     Returns:
         dict: The new state.
@@ -265,25 +346,35 @@ def _on_success(state: dict, socket_path: str | None, monitoring_samples: int) -
     if state["failure_count"] > 0:
         logging.info("Network is reachable. Resetting failure count.")
 
-    if not alert_sent and socket_path:
+    reconciled = False
+    queried = False
+    state_unreadable = state["exists"] and not state["readable"]
+    due = time.time() - state["last_query_time"] >= NO_STATE_QUERY_INTERVAL
+    if not alert_sent and socket_path and (state["was_failing"] or state_unreadable or due):
+        queried = True
         record = query_receiver(socket_path)
-        if record and record.get("evacuation_recorded") and not record.get("recovery_requested"):
-            logging.info(
-                "Receiver holds an un-recovered evacuation record; arming the recovery nic-up"
-            )
+        if record and record.get("awaiting_nic_up"):
+            logging.info("Receiver is waiting for a nic-up; arming the recovery nic-up")
             alert_sent = True
+            reconciled = True
 
     if alert_sent:
         success_count += 1
         logging.info(f"Network recovered. Success count: {success_count}/{monitoring_samples}")
-        if success_count >= monitoring_samples and socket_path:
+        if success_count >= monitoring_samples and socket_path and not reconciled:
             if send_nic_up_alert(socket_path):
                 alert_sent = False
                 success_count = 0
     else:
         success_count = 0
 
-    return {"failure_count": 0, "alert_sent": alert_sent, "success_count": success_count}
+    return {
+        "failure_count": 0,
+        "alert_sent": alert_sent,
+        "success_count": success_count,
+        "was_failing": False,
+        "last_query_time": time.time() if queried else state["last_query_time"],
+    }
 
 
 def tcp_check(
@@ -319,8 +410,12 @@ def tcp_check(
     else:
         new_state = _on_success(state, socket_path, monitoring_samples)
 
+    for run_only in ("exists", "readable"):
+        new_state.pop(run_only, None)
+        state.pop(run_only, None)
     if new_state != state:
-        write_state(state_file, **new_state)
+        if not write_state(state_file, **new_state):
+            logging.error("Failed to write state file")
 
 
 def _configure_logging():

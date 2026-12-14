@@ -80,8 +80,13 @@ def test_failed_copy_keeps_the_old_script(builder):
     destination.parent.mkdir(parents=True)
     destination.write_text("# old version of the health check\n")
 
-    with patch("config_builder.shutil.copy", side_effect=OSError("disk full")):
+    def partial_copy(source, target):
+        Path(target).write_text("# half of the new script\n")
+        raise OSError("disk full")
+
+    with patch("config_builder.shutil.copy", side_effect=partial_copy):
         with pytest.raises(OSError):
             config._write_health_check_script()
 
     assert destination.read_text() == "# old version of the health check\n"
+    assert [p.name for p in destination.parent.iterdir()] == [destination.name]

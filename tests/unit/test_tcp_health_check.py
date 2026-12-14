@@ -4,12 +4,16 @@
 """Unit tests for tcp_health_check module."""
 
 import json
+import logging
 import socket
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from tcp_health_check import (
+    NO_STATE_QUERY_INTERVAL,
+    QUERY_TIMEOUT,
+    SOCKET_TIMEOUT,
     NetworkStatus,
     query_receiver,
     read_state,
@@ -18,6 +22,11 @@ from tcp_health_check import (
     tcp_check,
     write_state,
 )
+
+
+def saved(state):
+    """Return the saved state without the run-time flags and the query clock."""
+    return {k: v for k, v in state.items() if k not in ("exists", "readable", "last_query_time")}
 
 
 @pytest.fixture(autouse=True)
@@ -388,13 +397,23 @@ class TestRecovery:
         mock_conn.side_effect = socket.error("down")
         tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
         mock_down.assert_called_once_with(self.SOCKET)
-        assert read_state(state) == {"failure_count": 0, "alert_sent": True, "success_count": 0}
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": True,
+            "success_count": 0,
+            "was_failing": True,
+        }
 
         mock_conn.side_effect = None
         mock_conn.return_value = self._reachable()
         tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
         mock_up.assert_called_once_with(self.SOCKET)
-        assert read_state(state) == {"failure_count": 0, "alert_sent": False, "success_count": 0}
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": False,
+            "success_count": 0,
+            "was_failing": False,
+        }
 
         tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
         mock_up.assert_called_once_with(self.SOCKET)
@@ -425,7 +444,12 @@ class TestRecovery:
 
         mock_down.assert_not_called()
         mock_up.assert_not_called()
-        assert read_state(state) == {"failure_count": 0, "alert_sent": False, "success_count": 0}
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": False,
+            "success_count": 0,
+            "was_failing": False,
+        }
 
     @patch("tcp_health_check.send_nic_up_alert", return_value=True)
     @patch("tcp_health_check.send_nic_down_alert", return_value=False)
@@ -452,7 +476,12 @@ class TestRecovery:
 
         mock_down.assert_called_once_with(self.SOCKET)
         mock_up.assert_called_once_with(self.SOCKET)
-        assert read_state(state) == {"failure_count": 0, "alert_sent": False, "success_count": 0}
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": False,
+            "success_count": 0,
+            "was_failing": False,
+        }
 
     @patch("tcp_health_check.send_nic_down_alert")
     @patch("tcp_health_check.socket.create_connection")
@@ -471,8 +500,13 @@ class TestRecovery:
 
         tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
 
-        assert seen["on_disk"] == {"failure_count": 0, "alert_sent": True, "success_count": 0}
-        assert read_state(state) == {"failure_count": 0, "alert_sent": True, "success_count": 0}
+        assert seen["on_disk"]["alert_sent"] is True
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": True,
+            "success_count": 0,
+            "was_failing": True,
+        }
 
     @patch("tcp_health_check.send_nic_up_alert")
     @patch("tcp_health_check.send_nic_down_alert", side_effect=SystemExit)
@@ -497,7 +531,12 @@ class TestRecovery:
         tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
 
         mock_up.assert_called_once_with(self.SOCKET)
-        assert read_state(state) == {"failure_count": 0, "alert_sent": False, "success_count": 0}
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": False,
+            "success_count": 0,
+            "was_failing": False,
+        }
 
     @patch("tcp_health_check.send_nic_up_alert", side_effect=[False, True])
     @patch("tcp_health_check.socket.create_connection")
@@ -534,10 +573,11 @@ class TestRecovery:
         state = tmp_path / "state.json"
         state.write_text(json.dumps({"failure_count": 2}))
 
-        assert read_state(str(state)) == {
+        assert saved(read_state(str(state))) == {
             "failure_count": 2,
             "alert_sent": False,
             "success_count": 0,
+            "was_failing": False,
         }
 
 
@@ -568,7 +608,12 @@ class TestRecoveryHysteresis:
 
         tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=3, state_file=state)
         mock_up.assert_called_once_with(self.SOCKET)
-        assert read_state(state) == {"failure_count": 0, "alert_sent": False, "success_count": 0}
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": False,
+            "success_count": 0,
+            "was_failing": False,
+        }
 
     @patch("tcp_health_check.send_nic_up_alert", return_value=True)
     @patch("tcp_health_check.socket.create_connection")
@@ -612,10 +657,12 @@ class TestStateFile:
 
         assert write_state(str(state), 2, True, 1) is True
 
-        assert json.loads(state.read_text()) == {
+        on_disk = json.loads(state.read_text())
+        assert {k: v for k, v in on_disk.items() if k != "last_query_time"} == {
             "failure_count": 2,
             "alert_sent": True,
             "success_count": 1,
+            "was_failing": False,
         }
         assert [p.name for p in tmp_path.iterdir()] == ["state.json"]
 
@@ -650,19 +697,28 @@ class TestReconcile:
     ):
         """The nic-down landed but the state write failed: recovery still happens."""
         state = str(tmp_path / "state.json")
-        write_state(state, 0, False, 0)
-        mock_query.return_value = {
-            "status": "success",
-            "evacuation_recorded": True,
-            "recovery_requested": False,
-        }
+        # What the failed write left behind: the run was a failure, no alert was saved.
+        write_state(state, 0, False, 0, was_failing=True)
+        mock_query.return_value = {"status": "success", "awaiting_nic_up": True}
         mock_conn.return_value = self._reachable()
 
+        # The run that queries does not also send nic-up.
         tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
 
         mock_query.assert_called_once_with(self.SOCKET)
+        mock_up.assert_not_called()
+        assert read_state(state)["alert_sent"] is True
+
+        # The next healthy run sends it.
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
         mock_up.assert_called_once_with(self.SOCKET)
-        assert read_state(state) == {"failure_count": 0, "alert_sent": False, "success_count": 0}
+        assert saved(read_state(state)) == {
+            "failure_count": 0,
+            "alert_sent": False,
+            "success_count": 0,
+            "was_failing": False,
+        }
 
     @patch("tcp_health_check.query_receiver")
     @patch("tcp_health_check.send_nic_up_alert")
@@ -773,3 +829,214 @@ class TestReconcile:
         assert record["evacuation_recorded"] is True
         assert record["recovery_requested"] is False
         assert record["fencing_completed"] is True
+
+
+class TestReconcileRules:
+    """The reconcile only re-arms recovery the receiver is waiting for, and only when needed."""
+
+    SERVERS = ["10.0.0.1:8301"]
+    SOCKET = "hypervisor/shutdown.sock"
+
+    @staticmethod
+    def _reachable():
+        conn = MagicMock()
+        conn.__enter__ = MagicMock()
+        conn.__exit__ = MagicMock()
+        return conn
+
+    def _after_failed_write(self, mock_conn, state):
+        """Run a failure that reaches the threshold while its state write fails."""
+        mock_conn.side_effect = socket.error("down")
+        with patch("tcp_health_check.write_state", return_value=False):
+            tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+        mock_conn.side_effect = None
+        mock_conn.return_value = self._reachable()
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {"status": "success", "awaiting_nic_up": True},
+            {"status": "error", "message": "Unknown network status: query"},
+            None,
+        ],
+    )
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_up_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_failed_cap_is_never_rearmed(self, mock_conn, mock_up, mock_query, reply, tmp_path):
+        """A receiver that gave up after its retry cap is left for the operator."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0, was_failing=True)
+        mock_query.return_value = {"status": "success", "awaiting_nic_up": False}
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_up.assert_not_called()
+        assert read_state(state)["alert_sent"] is False
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.socket.create_connection")
+    def test_maintenance_handoff_is_never_rearmed(self, mock_conn, mock_query, tmp_path):
+        """A receiver that handed the node to an operator is not asked to recover again."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0, was_failing=True)
+        mock_query.return_value = {"status": "success", "awaiting_nic_up": False}
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_query.assert_called_once_with(self.SOCKET)
+        assert read_state(state)["alert_sent"] is False
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.socket.create_connection")
+    def test_no_query_in_steady_state(self, mock_conn, mock_query, tmp_path):
+        """Healthy checks with nothing to suspect do not contact the receiver."""
+        state = str(tmp_path / "state.json")
+        mock_conn.return_value = self._reachable()
+
+        for _ in range(5):
+            tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        # A fresh state file makes the receiver be asked once, never on each check.
+        mock_query.assert_called_once_with(self.SOCKET)
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_down_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_first_healthy_check_after_failures_reconciles(
+        self, mock_conn, mock_down, mock_query, tmp_path
+    ):
+        """The healthy check right after failures asks the receiver, once."""
+        state = str(tmp_path / "state.json")
+        self._after_failed_write(mock_conn, state)
+        mock_query.return_value = {"status": "success", "awaiting_nic_up": False}
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_query.assert_called_once_with(self.SOCKET)
+        assert read_state(state)["alert_sent"] is False
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_down_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_unreadable_state_file_triggers_the_query(
+        self, mock_conn, mock_down, mock_query, tmp_path
+    ):
+        """A state file that cannot be read may have lost the alert, so the receiver is asked."""
+        state = str(tmp_path / "state.json")
+        mock_query.return_value = {"status": "success", "awaiting_nic_up": True}
+        mock_conn.return_value = self._reachable()
+        path = tmp_path / "state.json"
+        path.write_text("{not json")
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_query.assert_called_once_with(self.SOCKET)
+        assert read_state(state)["alert_sent"] is True
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.socket.create_connection")
+    def test_no_state_file_queries_at_most_every_interval(self, mock_conn, mock_query, tmp_path):
+        """With no state file the receiver is asked, but not on every check."""
+        state = str(tmp_path / "state.json")
+        mock_query.return_value = {"status": "success", "awaiting_nic_up": False}
+        mock_conn.return_value = self._reachable()
+        clock = [1000.0]
+
+        with patch("tcp_health_check.time.time", side_effect=lambda: clock[0]):
+            for _ in range(5):
+                tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+            assert mock_query.call_count == 1
+
+            clock[0] += NO_STATE_QUERY_INTERVAL - 1
+            tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+            assert mock_query.call_count == 1
+
+            clock[0] += 2
+            tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+            assert mock_query.call_count == 2
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_down_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_lost_alert_on_a_fresh_node_is_recovered_by_the_periodic_query(
+        self, mock_conn, mock_down, mock_query, tmp_path
+    ):
+        """First outage on a node with no state file, and the write fails: still recovered."""
+        state = str(tmp_path / "state.json")
+        self._after_failed_write(mock_conn, state)
+        mock_query.return_value = {"status": "success", "awaiting_nic_up": True}
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        assert mock_query.call_count >= 1
+        assert read_state(state)["alert_sent"] is True
+
+    @patch("tcp_health_check.query_receiver")
+    @patch("tcp_health_check.send_nic_up_alert", return_value=True)
+    @patch("tcp_health_check.send_nic_down_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_normal_outage_needs_no_reconcile(
+        self, mock_conn, mock_down, mock_up, mock_query, tmp_path
+    ):
+        """When the nic-down state was saved, recovery follows the alert flag alone."""
+        state = str(tmp_path / "state.json")
+        mock_conn.side_effect = socket.error("down")
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+        mock_conn.side_effect = None
+        mock_conn.return_value = self._reachable()
+
+        tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        mock_query.assert_not_called()
+        mock_up.assert_called_once_with(self.SOCKET)
+
+    @patch("tcp_health_check.socket.socket")
+    @patch("tcp_health_check.time.time")
+    @patch.dict("os.environ", {"SNAP_DATA": "/snap/data"})
+    def test_query_waits_longer_than_an_alert(self, mock_time, mock_socket_class):
+        """A slow receiver can still answer a query within the run's time budget."""
+        mock_sock = MagicMock()
+        mock_socket_class.return_value.__enter__.return_value = mock_sock
+        mock_sock.recv.return_value = b'{"status": "success", "awaiting_nic_up": true}'
+
+        query_receiver(self.SOCKET)
+
+        mock_sock.settimeout.assert_called_once_with(QUERY_TIMEOUT)
+        assert QUERY_TIMEOUT > SOCKET_TIMEOUT
+
+    @patch("tcp_health_check.send_nic_down_alert", return_value=True)
+    @patch("tcp_health_check.socket.create_connection")
+    def test_failed_write_on_alert_run_leaves_a_nonzero_count(
+        self, mock_conn, mock_down, tmp_path
+    ):
+        """The old state file is left untouched when the write fails."""
+        state = str(tmp_path / "state.json")
+        write_state(state, 0, False, 0)
+        mock_conn.side_effect = socket.error("down")
+
+        with patch("tcp_health_check.write_state", return_value=False):
+            tcp_check(self.SERVERS, self.SOCKET, monitoring_samples=1, state_file=state)
+
+        assert read_state(state)["failure_count"] == 0
+        mock_down.assert_called_once_with(self.SOCKET)
+
+    @patch("tcp_health_check.socket.socket")
+    @patch("tcp_health_check.time.time")
+    @patch.dict("os.environ", {"SNAP_DATA": "/snap/data"})
+    def test_unknown_status_reply_is_not_an_error(self, mock_time, mock_socket_class, caplog):
+        """An older receiver rejects queries; that is normal and not an error."""
+        mock_sock = MagicMock()
+        mock_socket_class.return_value.__enter__.return_value = mock_sock
+        mock_sock.recv.return_value = b'{"status": "error", "message": "Unknown network status"}'
+        mock_time.return_value = 1234567890.123
+
+        with caplog.at_level(logging.DEBUG):
+            assert query_receiver(self.SOCKET) is None
+
+        assert "ERROR" not in {r.levelname for r in caplog.records}
+        assert any("cannot answer queries" in r.getMessage() for r in caplog.records)

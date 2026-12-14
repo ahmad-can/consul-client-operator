@@ -132,6 +132,7 @@ class ConsulConfigBuilder:
                 logger.info(f"TCP health check script copied to {destination_path}")
             except Exception as e:
                 logger.error(f"Failed to copy TCP health check script: {e}")
+                tmp_path.unlink(missing_ok=True)
                 raise
 
     @property
